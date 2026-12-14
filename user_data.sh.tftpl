@@ -1,0 +1,94 @@
+#!/bin/bash
+set -euo pipefail
+
+echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/99-tailscale-forwarding.conf
+sysctl -p /etc/sysctl.d/99-tailscale-forwarding.conf
+
+cat > /usr/local/sbin/tailscale-vpc-rules <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+IFS=, read -ra vpc_cidrs <<< '${vpc_routes}'
+rules="$(ip -4 rule show priority 2500)"
+for cidr in "$${vpc_cidrs[@]}"; do
+  if ! grep -Fq "to $cidr lookup main" <<< "$rules"; then
+    ip -4 rule add to "$cidr" priority 2500 lookup main
+  fi
+done
+EOF
+chmod 755 /usr/local/sbin/tailscale-vpc-rules
+
+cat > /etc/systemd/system/tailscale-vpc-rules.service <<'EOF'
+[Unit]
+Description=Prefer VPC routes over overlapping Tailscale routes
+Wants=network-online.target
+After=network-online.target
+Before=tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tailscale-vpc-rules
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now tailscale-vpc-rules.service
+
+dnf install -y iptables
+curl -fsSL https://tailscale.com/install.sh | sh
+systemctl enable --now tailscaled
+
+cat > /etc/systemd/system/tailscale-mss-clamp.service <<'EOF'
+[Unit]
+Description=Clamp TCP MSS for Tailscale forwarding
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'iptables -t mangle -C FORWARD -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || iptables -t mangle -A FORWARD -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now tailscale-mss-clamp.service
+
+secret_string=""
+for attempt in {1..12}; do
+  if secret_string="$(aws secretsmanager get-secret-value \
+    --secret-id '${auth_key_secret_arn}' \
+    --query 'SecretString' \
+    --output text \
+    --region '${region}')"; then
+    break
+  fi
+  echo "Failed to retrieve the Tailscale auth key (attempt $attempt/12)" >&2
+  if [ "$attempt" -eq 12 ]; then
+    exit 1
+  fi
+  sleep 5
+done
+
+if ! auth_key="$(printf '%s' "$secret_string" | python3 -c '
+import json
+import sys
+
+try:
+    secret = json.load(sys.stdin)
+except json.JSONDecodeError:
+    sys.exit("The Tailscale secret must be a JSON object")
+if not isinstance(secret, dict) or not isinstance(secret.get("auth.key"), str) or not secret["auth.key"]:
+    sys.exit("The Tailscale secret must contain a non-empty string field named auth.key")
+sys.stdout.write(secret["auth.key"])
+')"; then
+  exit 1
+fi
+unset secret_string
+
+tailscale up --auth-key="$auth_key" --hostname='${hostname}' \
+  --advertise-routes='${vpc_routes}' --accept-routes --snat-subnet-routes=false
+unset auth_key
